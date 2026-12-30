@@ -118,6 +118,17 @@ struct TInputTableInfo
     std::optional<TRlsReadSpec> RlsReadSpec;
 };
 
+//! Collects metadata in batches, preserving the input order and per-path transactions.
+std::vector<TInputTableInfo> CollectInputTablesInfo(
+    const std::vector<NYPath::TRichYPath>& paths,
+    const NApi::NNative::IClientPtr& client,
+    const NNodeTrackerClient::TNodeDirectoryPtr& nodeDirectory,
+    const NChunkClient::TFetchChunkSpecConfigPtr& config,
+    NObjectClient::TTransactionId transactionId,
+    const std::vector<i32>& extensionTags,
+    const NChunkClient::TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
+    const NLogging::TLogger& logger);
+
 TInputTableInfo CollectInputTableInfo(
     const NYPath::TRichYPath& path,
     const NApi::NNative::IClientPtr& client,

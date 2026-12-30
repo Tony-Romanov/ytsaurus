@@ -9,6 +9,7 @@
 #include <yt/yt/ytlib/api/native/client.h>
 
 #include <yt/yt/ytlib/chunk_client/chunk_meta_extensions.h>
+#include <yt/yt/ytlib/chunk_client/chunk_spec_fetcher.h>
 #include <yt/yt/ytlib/chunk_client/erasure_helpers.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
 #include <yt/yt/ytlib/chunk_client/input_chunk.h>
@@ -48,6 +49,7 @@
 #include <yt/yt/core/concurrency/async_stream.h>
 #include <yt/yt/core/concurrency/periodic_yielder.h>
 #include <yt/yt/core/concurrency/scheduler.h>
+#include <yt/yt/core/concurrency/serialized_invoker.h>
 
 #include <yt/yt/core/compression/codec.h>
 
@@ -324,49 +326,90 @@ void ValidateDynamicTableTimestamp(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+std::vector<TInputTableAttributes> FetchInputTablesAttributes(
+    const NNative::IClientPtr& client,
+    const std::vector<const TUserObject*>& userObjects,
+    const TLogger& logger)
+{
+    const auto& Logger = logger;
+
+    struct TBatch
+    {
+        TObjectServiceProxy::TReqExecuteBatchPtr Request;
+        std::vector<int> TableIndices;
+    };
+
+    std::vector<TBatch> batches;
+    THashMap<TCellTag, int> cellTagToBatchIndex;
+    for (int tableIndex = 0; tableIndex < std::ssize(userObjects); ++tableIndex) {
+        const auto& userObject = *userObjects[tableIndex];
+        if (userObject.Type != EObjectType::Table) {
+            THROW_ERROR_EXCEPTION("Invalid type of %v: expected %Qlv, actual %Qlv",
+                userObject.GetPath(),
+                EObjectType::Table,
+                userObject.Type);
+        }
+
+        auto [it, inserted] = cellTagToBatchIndex.emplace(userObject.ExternalCellTag, batches.size());
+        if (inserted) {
+            auto proxy = CreateObjectServiceReadProxy(
+                client,
+                EMasterChannelKind::Follower,
+                userObject.ExternalCellTag);
+            batches.push_back({.Request = proxy.ExecuteBatch()});
+        }
+        auto& batch = batches[it->second];
+
+        auto req = TYPathProxy::Get(userObject.GetObjectIdPath() + "/@");
+        AddCellTagToSyncWith(req, userObject.ObjectId);
+        SetTransactionId(req, userObject.ExternalTransactionId);
+        ToProto(
+            req->mutable_attributes()->mutable_keys(),
+            std::vector<std::string>{"chunk_count", "dynamic", "schema"});
+        batch.Request->AddRequest(req);
+        batch.TableIndices.push_back(tableIndex);
+    }
+
+    YT_TLOG_INFO("Requesting input table attributes")
+        .With("TableCount", userObjects.size())
+        .With("CellCount", batches.size());
+
+    std::vector<TFuture<TObjectServiceProxy::TRspExecuteBatchPtr>> futures;
+    for (const auto& batch : batches) {
+        futures.push_back(batch.Request->Invoke());
+    }
+    auto responses = WaitFor(AllSucceeded(futures))
+        .ValueOrThrow();
+
+    std::vector<TInputTableAttributes> result(userObjects.size());
+    for (int batchIndex = 0; batchIndex < std::ssize(batches); ++batchIndex) {
+        const auto& indices = batches[batchIndex].TableIndices;
+        for (int responseIndex = 0; responseIndex < std::ssize(indices); ++responseIndex) {
+            int tableIndex = indices[responseIndex];
+            auto rspOrError = responses[batchIndex]->GetResponse<TYPathProxy::TRspGet>(responseIndex);
+            THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError, "Error getting attributes of %v",
+                userObjects[tableIndex]->Path);
+            auto attributes = ConvertToAttributes(TYsonString(rspOrError.Value()->value()));
+            result[tableIndex] = TInputTableAttributes{
+                .ChunkCount = attributes->Get<int>("chunk_count"),
+                .Dynamic = attributes->Get<bool>("dynamic"),
+                .Schema = attributes->Get<TTableSchemaPtr>("schema"),
+            };
+        }
+    }
+    return result;
+}
+
+} // namespace
+
 TInputTableAttributes FetchInputTableAttributes(
     const NNative::IClientPtr& client,
     const TUserObject& userObject,
     const TLogger& logger)
 {
-    auto Logger = logger.WithTag("Path", userObject.GetPath());
-
-    if (userObject.Type != EObjectType::Table) {
-        THROW_ERROR_EXCEPTION("Invalid type of %v: expected %Qlv, actual %Qlv",
-            userObject.GetPath(),
-            EObjectType::Table,
-            userObject.Type);
-    }
-
-    YT_TLOG_INFO("Requesting table chunk count");
-
-    auto proxy = CreateObjectServiceReadProxy(
-        client,
-        EMasterChannelKind::Follower,
-        userObject.ExternalCellTag);
-
-    auto req = TYPathProxy::Get(userObject.GetObjectIdPath() + "/@");
-    AddCellTagToSyncWith(req, userObject.ObjectId);
-    SetTransactionId(req, userObject.ExternalTransactionId);
-    ToProto(
-        req->mutable_attributes()->mutable_keys(),
-        std::vector<std::string>{
-            "chunk_count",
-            "dynamic",
-            "schema",
-        });
-
-    auto rspOrError = WaitFor(proxy.Execute(req));
-    THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError, "Error getting chunk count of %v",
-        userObject.Path);
-
-    const auto& rsp = rspOrError.Value();
-    auto attributes = ConvertToAttributes(TYsonString(rsp->value()));
-    return TInputTableAttributes{
-        .ChunkCount = attributes->Get<int>("chunk_count"),
-        .Dynamic = attributes->Get<bool>("dynamic"),
-        .Schema = attributes->Get<TTableSchemaPtr>("schema"),
-    };
+    return FetchInputTablesAttributes(client, {&userObject}, logger).front();
 }
 
 std::vector<TChunkSpec> FetchInputTableChunkSpecs(
@@ -405,7 +448,98 @@ std::vector<TChunkSpec> FetchInputTableChunkSpecs(
         Logger);
 }
 
-// TODO(max42): unify with input chunk collection procedure in operation_controller_detail.cpp.
+std::vector<TInputTableInfo> CollectInputTablesInfo(
+    const std::vector<TRichYPath>& paths,
+    const NNative::IClientPtr& client,
+    const TNodeDirectoryPtr& nodeDirectory,
+    const TFetchChunkSpecConfigPtr& config,
+    TTransactionId transactionId,
+    const std::vector<i32>& extensionTags,
+    const TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
+    const TLogger& logger)
+{
+    const auto& Logger = logger;
+
+    if (paths.empty()) {
+        return {};
+    }
+
+    std::vector<TUserObject> userObjects;
+    userObjects.reserve(paths.size());
+    std::vector<TUserObject*> mutableObjects;
+    std::vector<const TUserObject*> objects;
+    for (const auto& path : paths) {
+        auto* userObject = &userObjects.emplace_back(path, path.GetTransactionId());
+        mutableObjects.push_back(userObject);
+        objects.push_back(userObject);
+    }
+    GetUserObjectBasicAttributes(
+        client,
+        mutableObjects,
+        transactionId,
+        Logger,
+        EPermission::Read,
+        getBasicAttributesOptions);
+
+    auto attributes = FetchInputTablesAttributes(client, objects, Logger);
+    auto fetchConfig = config ? config : New<TFetchChunkSpecConfig>();
+    auto fetcher = New<TMasterChunkSpecFetcher>(
+        client,
+        nodeDirectory,
+        CreateSerializedInvoker(GetCurrentInvoker()),
+        TMasterChunkSpecFetcherOptions{
+            .MasterReadOptions = {.ReadFrom = EMasterChannelKind::Follower},
+            .MaxChunksPerFetch = fetchConfig->MaxChunksPerFetch,
+            .MaxChunksPerLocateRequest = fetchConfig->MaxChunksPerLocateRequest,
+            .FetchRequestInitializer = [&] (const TChunkOwnerYPathProxy::TReqFetchPtr& req, int tableIndex) {
+                req->add_extension_tags(TProtoExtensionTag<TMiscExt>::Value);
+                for (auto extensionTag : extensionTags) {
+                    req->add_extension_tags(extensionTag);
+                }
+                req->set_fetch_all_meta_extensions(false);
+                SetTransactionId(req, userObjects[tableIndex].ExternalTransactionId);
+            },
+        },
+        Logger);
+
+    for (int tableIndex = 0; tableIndex < std::ssize(paths); ++tableIndex) {
+        const auto& userObject = userObjects[tableIndex];
+        const auto& tableAttributes = attributes[tableIndex];
+        auto ranges = paths[tableIndex].GetNewRanges(
+            tableAttributes.Schema->ToComparator(),
+            tableAttributes.Schema->GetKeyColumnTypes());
+        fetcher->Add(
+            userObject.ObjectId,
+            userObject.ExternalCellTag,
+            // XXX(babenko): YT-11825
+            tableAttributes.Dynamic && !tableAttributes.Schema->IsSorted() ? -1 : tableAttributes.ChunkCount,
+            tableIndex,
+            ranges);
+    }
+    WaitFor(fetcher->Fetch())
+        .ThrowOnError();
+
+    std::vector<TInputTableInfo> result(paths.size());
+    for (const auto& chunkSpec : fetcher->GetChunkSpecsOrderedNaturally()) {
+        int tableIndex = chunkSpec.table_index();
+        result[tableIndex].Chunks.push_back(New<TInputChunk>(
+            chunkSpec,
+            attributes[tableIndex].Schema->GetKeyColumnCount()));
+    }
+    for (int tableIndex = 0; tableIndex < std::ssize(paths); ++tableIndex) {
+        auto& info = result[tableIndex];
+        auto pathLogger = Logger.WithTag("Path", paths[tableIndex].GetPath());
+        info.Schema = std::move(attributes[tableIndex].Schema);
+        info.Dynamic = attributes[tableIndex].Dynamic;
+        info.RlsReadSpec = TRlsReadSpec::BuildFromRowLevelAclAndTableSchema(
+            info.Schema,
+            userObjects[tableIndex].RowLevelAcl,
+            client->GetOptions().GetAuthenticatedUser(),
+            pathLogger());
+    }
+    return result;
+}
+
 TInputTableInfo CollectInputTableInfo(
     const TRichYPath& path,
     const NNative::IClientPtr& client,
@@ -416,48 +550,16 @@ TInputTableInfo CollectInputTableInfo(
     const TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
     const TLogger& logger)
 {
-    auto Logger = logger.WithTag("Path", path.GetPath());
-
-    TUserObject userObject(path);
-    GetUserObjectBasicAttributes(
-        client,
-        {&userObject},
-        transactionId,
-        Logger,
-        EPermission::Read,
-        getBasicAttributesOptions);
-
-    auto tableAttributes = FetchInputTableAttributes(client, userObject, logger);
-    auto ranges = path.GetNewRanges(
-        tableAttributes.Schema->ToComparator(),
-        tableAttributes.Schema->GetKeyColumnTypes());
-    auto chunkSpecs = FetchInputTableChunkSpecs(
+    auto result = CollectInputTablesInfo(
+        {path},
         client,
         nodeDirectory,
-        userObject,
-        tableAttributes,
-        ranges,
         config,
+        transactionId,
         extensionTags,
+        getBasicAttributesOptions,
         logger);
-
-    std::vector<TInputChunkPtr> inputChunks;
-    for (const auto& chunkSpec : chunkSpecs) {
-        inputChunks.push_back(New<TInputChunk>(chunkSpec, tableAttributes.Schema->GetKeyColumnCount()));
-    }
-
-    auto rlsReadSpec = TRlsReadSpec::BuildFromRowLevelAclAndTableSchema(
-        tableAttributes.Schema,
-        userObject.RowLevelAcl,
-        client->GetOptions().GetAuthenticatedUser(),
-        Logger());
-
-    return TInputTableInfo{
-        .Chunks = std::move(inputChunks),
-        .Schema = std::move(tableAttributes.Schema),
-        .Dynamic = tableAttributes.Dynamic,
-        .RlsReadSpec = std::move(rlsReadSpec),
-    };
+    return std::move(result.front());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
